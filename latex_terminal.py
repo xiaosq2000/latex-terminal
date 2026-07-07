@@ -2,6 +2,7 @@ import argparse
 import base64
 import io
 import re
+import select
 import sys
 import os
 import struct
@@ -32,6 +33,77 @@ except Exception:
 # Constants
 CHUNK_SIZE = 4096
 
+# Used when the terminal's foreground color cannot be detected.
+DEFAULT_MATH_COLOR = "#eeeeee"
+
+
+def _parse_osc_color(reply):
+    """
+    Parses an OSC color reply payload like 'rgb:eeee/eeee/eeee' into '#rrggbb'.
+    Components may be 1-4 hex digits each (XParseColor format).
+    """
+    m = re.search(r"rgba?:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)", reply)
+    if not m:
+        return None
+    channels = [
+        round(int(comp, 16) * 255 / (16 ** len(comp) - 1)) for comp in m.groups()
+    ]
+    return "#{:02x}{:02x}{:02x}".format(*channels)
+
+
+def query_terminal_foreground(timeout=0.2):
+    """
+    Queries the terminal's default foreground color via OSC 10, so rendered
+    math matches the color of surrounding text on both dark and light themes.
+    Returns '#rrggbb', or None if there is no tty or it does not reply in time.
+    """
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        old_attrs = termios.tcgetattr(fd)
+        attrs = termios.tcgetattr(fd)
+        attrs[3] &= ~(termios.ECHO | termios.ICANON)
+        termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+        try:
+            os.write(fd, b"\x1b]10;?\x1b\\")
+            reply = b""
+            # Reply is terminated by BEL or ST depending on the terminal.
+            while not (reply.endswith(b"\x07") or reply.endswith(b"\x1b\\")):
+                ready, _, _ = select.select([fd], [], [], timeout)
+                if not ready:
+                    return None
+                reply += os.read(fd, 64)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    except Exception:
+        return None
+    finally:
+        os.close(fd)
+    return _parse_osc_color(reply.decode("ascii", "replace"))
+
+
+def foreground_from_colorfgbg():
+    """
+    Derives a readable foreground from the COLORFGBG variable (set by some
+    terminals, e.g. 'COLORFGBG=15;0'). Only the background field is used,
+    since palette indices don't map reliably to exact colors.
+    """
+    fields = os.environ.get("COLORFGBG", "").split(";")
+    if not fields[-1].isdigit():
+        return None
+    dark_background = int(fields[-1]) in (0, 1, 2, 3, 4, 5, 6, 8)
+    return DEFAULT_MATH_COLOR if dark_background else "#111111"
+
+
+def resolve_math_color():
+    return (
+        query_terminal_foreground()
+        or foreground_from_colorfgbg()
+        or DEFAULT_MATH_COLOR
+    )
+
 
 def get_terminal_cell_dims():
     """
@@ -56,7 +128,7 @@ def get_png_dimensions(data):
     return w, h
 
 
-def render_latex_fallback(latex_str, dpi=200, fontsize=14, color="#eeeeee", padding=0.0):
+def render_latex_fallback(latex_str, dpi=200, fontsize=14, color=DEFAULT_MATH_COLOR, padding=0.0):
     """
     Fallback rendering using system pdflatex and ImageMagick's convert.
     Used for complex LaTeX that Matplotlib cannot handle.
@@ -150,7 +222,7 @@ def render_latex_fallback(latex_str, dpi=200, fontsize=14, color="#eeeeee", padd
     return None
 
 
-def render_latex_to_png(latex_str, dpi=200, fontsize=14, color="#eeeeee", padding=0.0):
+def render_latex_to_png(latex_str, dpi=200, fontsize=14, color=DEFAULT_MATH_COLOR, padding=0.0):
     buf = io.BytesIO()
 
     # Create figure
@@ -269,7 +341,7 @@ def parse_input(text):
     return [p for p in parts if p]
 
 
-def print_buffered_line(line_buffer, cell_w, cell_h):
+def print_buffered_line(line_buffer, cell_w, cell_h, math_color=DEFAULT_MATH_COLOR):
     if not line_buffer:
         return
 
@@ -295,7 +367,7 @@ def print_buffered_line(line_buffer, cell_w, cell_h):
 
             png_bytes = render_latex_to_png(
                 latex_wrapped, dpi=target_dpi, fontsize=target_fontsize,
-                color="#eeeeee", padding=config.INLINE_MATH_PADDING
+                color=math_color, padding=config.INLINE_MATH_PADDING
             )
 
             if png_bytes:
@@ -389,20 +461,21 @@ def main():
     segments = parse_input(content)
     cell_w, cell_h, term_cols, term_rows = get_terminal_cell_dims()
     term_px_width = term_cols * cell_w
+    math_color = resolve_math_color()
     current_line_buffer = []
 
     for seg in segments:
         if seg.startswith("$$") and seg.endswith("$$") and len(seg) > 4:
             if current_line_buffer:
-                print_buffered_line(current_line_buffer, cell_w, cell_h)
+                print_buffered_line(current_line_buffer, cell_w, cell_h, math_color)
                 current_line_buffer = []
 
             # Sanitize block math
             clean_content = sanitize_latex(seg[2:-2])
 
             png_bytes = render_latex_to_png(
-                f"${clean_content}$", dpi=config.BLOCK_MATH_DPI, fontsize=config.BLOCK_MATH_FONT_SIZE, 
-                color="#eeeeee", padding=config.BLOCK_MATH_PADDING
+                f"${clean_content}$", dpi=config.BLOCK_MATH_DPI, fontsize=config.BLOCK_MATH_FONT_SIZE,
+                color=math_color, padding=config.BLOCK_MATH_PADDING
             )
 
             if png_bytes:
@@ -451,13 +524,13 @@ def main():
             parts = seg.split('\n')
             for i, part in enumerate(parts):
                 if i > 0:
-                    print_buffered_line(current_line_buffer, cell_w, cell_h)
+                    print_buffered_line(current_line_buffer, cell_w, cell_h, math_color)
                     current_line_buffer = []
                 if part:
                     current_line_buffer.append(('text', part))
 
     if current_line_buffer:
-        print_buffered_line(current_line_buffer, cell_w, cell_h)
+        print_buffered_line(current_line_buffer, cell_w, cell_h, math_color)
 
 
 if __name__ == "__main__":
